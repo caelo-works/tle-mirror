@@ -43,37 +43,46 @@ jobs:
           echo "-- any notice about changes:"
           grep -iE 'retire|deprecat|no longer|renam|discontinu|notice|changed' index.html | sed -E 's/<[^>]+>/ /g; s/[[:space:]]+/ /g' | cut -c1-300 | head -20
 
-      - name: Candidate replacements found on the page
-        run: |
-          set -uo pipefail
-          curl -sS -L -o index.html --max-time 60 "https://celestrak.org/NORAD/elements/" || true
-          cands=$(grep -oE '(GROUP|SPECIAL)=[A-Za-z0-9_-]+' index.html | sort -u | grep -iE '30|launch|new|recent|last' || true)
-          [ -n "$cands" ] || echo "no candidate on the page"
-          for c in $cands; do
-            code=$(curl -sS -o c.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?${c}&FORMAT=tle") || code=000
-            echo "== ${c} -> HTTP ${code}, $(wc -c < c.txt) bytes, $(grep -cE '^1 ' c.txt || true) objects"
-            head -c 200 c.txt; echo
-            echo "-- launches in it (YYNNN, count):"
-            grep -E '^1 ' c.txt | cut -c10-14 | sort | uniq -c | tail -12
-            sleep 2
-          done
-
-      - name: Do "active" and the per-year catalog cover fresh launches?
+      - name: How much of each group is missing from the TLE format?
         run: |
           set -uo pipefail
           year=$(date -u +%Y)
-          curl -sS -o active.tle --max-time 120 "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle" || true
+          for q in "GROUP=active" "GROUP=starlink" "GROUP=last-30-days" "INTDES=${year}"; do
+            curl -sS -o q.json --max-time 180 "https://celestrak.org/NORAD/elements/gp.php?${q}&FORMAT=json" || true
+            sleep 2
+            code=$(curl -sS -o q.tle -w "%{http_code}" --max-time 180 "https://celestrak.org/NORAD/elements/gp.php?${q}&FORMAT=tle") || code=000
+            sleep 2
+            total=$(jq 'length' q.json 2>/dev/null || echo "?")
+            six=$(jq '[.[] | select(.NORAD_CAT_ID >= 100000)] | length' q.json 2>/dev/null || echo "?")
+            tle=$(grep -cE '^1 ' q.tle || true)
+            echo "== ${q}: json=${total} objects, of which 6-digit ids=${six}; tle (HTTP ${code})=${tle} objects"
+          done
+          echo "-- 6-digit objects in active, by launch (first and last 8 launches):"
+          curl -sS -o a.json --max-time 180 "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=json" || true
+          jq -r '[.[] | select(.NORAD_CAT_ID >= 100000)] | group_by(.OBJECT_ID[0:8]) | .[] | "\(.[0].OBJECT_ID[0:8]) n=\(length) e.g. \(.[0].OBJECT_NAME) id=\(.[0].NORAD_CAT_ID)"' a.json > six.txt || true
+          wc -l < six.txt; head -8 six.txt; echo "..."; tail -8 six.txt
+          echo "-- lowest and highest 6-digit id in active:"
+          jq -r '[.[] | select(.NORAD_CAT_ID >= 100000)] | sort_by(.NORAD_CAT_ID) | (.[0], .[-1]) | "\(.NORAD_CAT_ID) \(.OBJECT_NAME) \(.OBJECT_ID) epoch \(.EPOCH)"' a.json || true
+          echo "-- names of 6-digit objects in active, by family:"
+          jq -r '.[] | select(.NORAD_CAT_ID >= 100000) | .OBJECT_NAME | sub("[-_ ]?[0-9].*$"; "")' a.json | sort | uniq -c | sort -rn | head -15 || true
+          echo "-- one full OMM record:"
+          jq -c '[.[] | select(.NORAD_CAT_ID >= 100000)][0]' a.json || true
+
+      - name: Other formats and the tle-new.txt link
+        run: |
+          set -uo pipefail
+          for fmt in 3le 2le xml kvn json-pretty; do
+            code=$(curl -sS -o f.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?GROUP=last-30-days&FORMAT=${fmt}") || code=000
+            echo "== FORMAT=${fmt} -> HTTP ${code}, $(wc -c < f.txt) bytes"
+            head -c 240 f.txt; echo
+            sleep 2
+          done
+          code=$(curl -sS -o n.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/tle-new.txt") || code=000
+          echo "== tle-new.txt -> HTTP ${code}, $(wc -c < n.txt) bytes, $(grep -cE '^1 ' n.txt || true) objects"
+          head -c 240 n.txt; echo
           sleep 2
-          curl -sS -o year.tle --max-time 120 "https://celestrak.org/NORAD/elements/gp.php?INTDES=${year}&FORMAT=tle" || true
-          echo "active: $(grep -cE '^1 ' active.tle || true) objects; INTDES=${year}: $(grep -cE '^1 ' year.tle || true) objects"
-          echo "today is day $(date -u +%j) of ${year}"
-          grep -E '^1 ' active.tle | cut -c3-7 | sort -u > active.ids
-          # Per launch of the year, most recent last: objects, how many of them
-          # are missing from "active", and the newest epoch day seen.
-          grep -E '^1 ' year.tle | awk '{ id=substr($0,3,5); l=substr($0,10,5); ep=substr($0,19,5); print l, id, ep }' > year.rows
-          awk 'NR==FNR { a[$1]=1; next }
-               { n[$1]++; if (!($2 in a)) m[$1]++; if ($3 > e[$1]) e[$1]=$3 }
-               END { for (l in n) printf "%s objects=%d missing_from_active=%d newest_epoch=%s\n", l, n[l], m[l]+0, e[l] }' \
-              active.ids year.rows | sort | tail -25
-          echo "-- totals for the year:"
-          awk 'NR==FNR { a[$1]=1; next } { t++; if (!($2 in a)) m++ } END { printf "objects=%d missing_from_active=%d\n", t, m+0 }' active.ids year.rows
+          code=$(curl -sS -o c.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?CATNR=101551&FORMAT=tle") || code=000
+          echo "== CATNR=101551 FORMAT=tle -> HTTP ${code}: $(head -c 200 c.txt)"
+          echo "-- notices on the documentation page:"
+          curl -sS -L -o doc.html --max-time 60 "https://celestrak.org/NORAD/documentation/gp-data-formats.php" || true
+          sed -E 's/<[^>]+>/ /g; s/[[:space:]]+/ /g' doc.html | grep -ioE '.{0,200}(99,?999|six.digit|6.digit|alpha.?5|nine.digit|9.digit).{0,260}' | head -12 || true
