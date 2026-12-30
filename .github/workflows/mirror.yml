@@ -8,8 +8,6 @@ on:
   schedule:
     - cron: '17 */8 * * *'   # every 8 hours
   workflow_dispatch:
-  push:
-    branches: [omm-test]   # dry run: fetches and checks, commits nothing
 
 permissions:
   contents: write
@@ -182,16 +180,7 @@ jobs:
           [ "$bad" -eq 0 ] || exit 1
           echo "ok: SHA256SUMS ($(wc -l < SHA256SUMS) files)"
 
-      - name: Keep the snapshot of a dry run
-        if: github.ref != 'refs/heads/main'
-        uses: actions/upload-artifact@v4
-        with:
-          name: snapshot
-          path: tle/
-          retention-days: 3
-
       - name: Commit if changed
-        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name  "caelo-works"
           git config user.email "291852469+caelo-works@users.noreply.github.com"

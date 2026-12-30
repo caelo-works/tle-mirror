@@ -11,8 +11,9 @@ does.
 Each object becomes three lines: the name padded to 24 columns, then element
 lines 1 and 2, in the order of the input, with LF line ends. Each value is
 reduced to the width of its TLE field the way CelesTrak's own TLE output does
-it (eccentricity truncated, long names cut and marked with '*'), so the result
-is the file CelesTrak serves for the same objects.
+it (eccentricity truncated, long names cut and marked with '*'). Compared with
+CelesTrak's file for the same objects, only the fifth digit of the drag term
+can differ, by one, when the source value falls halfway.
 
 Prints "<written> <skipped>" and exits non-zero when the input is not an OMM
 CSV file or when any row is malformed (nothing is then written).
@@ -126,7 +127,7 @@ def angle(value, what):
 def name_line(name):
     """The name on 24 columns. A longer name is cut and marked with '*',
     keeping a closing parenthesis, as CelesTrak's TLE output does."""
-    name = " ".join(name.split())
+    name = name.strip()
     if len(name) > 24:
         name = name[:22] + "*)" if name.endswith(")") else name[:23] + "*"
     return name.ljust(24)
