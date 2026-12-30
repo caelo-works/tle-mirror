@@ -1,6 +1,8 @@
 name: Probe catalog source
 
-# Temporary: locate the current CelesTrak URL for the full GP catalog.
+# Temporary: find out what CelesTrak serves today for the "last 30 days'
+# launches" group, which has answered 404 to the mirror since 2026-08-10, and
+# whether the per-launch-year catalog already covers fresh launches.
 
 on:
   push:
@@ -10,22 +12,68 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: INTDES year query
+      - name: GROUP=last-30-days in every format
         run: |
           set -uo pipefail
-          code=$(curl -sS -o y.txt -w "%{http_code}" --max-time 120 "https://celestrak.org/NORAD/elements/gp.php?INTDES=2002&FORMAT=tle") || true
-          echo "INTDES=2002 -> HTTP $code, $(wc -c < y.txt) bytes, $(grep -cE '^1 ' y.txt || true) objects"
-          head -3 y.txt
-          grep -c ENVISAT y.txt || echo "no ENVISAT"
+          for fmt in tle json csv; do
+            url="https://celestrak.org/NORAD/elements/gp.php?GROUP=last-30-days&FORMAT=${fmt}"
+            code=$(curl -sS -o body.txt -D head.txt -w "%{http_code}" --max-time 60 "$url") || code=000
+            echo "== FORMAT=${fmt} -> HTTP ${code}, $(wc -c < body.txt) bytes"
+            grep -iE '^(content-type|location|retry-after|x-|server):' head.txt | tr -d '\r' || true
+            echo "-- body (first 400 bytes):"
+            head -c 400 body.txt; echo
+            sleep 2
+          done
 
-      - name: SPECIAL=decaying query
+      - name: Groups listed on the element sets page
         run: |
           set -uo pipefail
-          code=$(curl -sS -o d.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?SPECIAL=decaying&FORMAT=tle") || true
-          echo "SPECIAL=decaying -> HTTP $code, $(wc -c < d.txt) bytes, $(grep -cE '^1 ' d.txt || true) objects"
+          code=$(curl -sS -L -o index.html -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/") || code=000
+          echo "index -> HTTP ${code}, $(wc -c < index.html) bytes"
+          echo "-- GROUP values:"
+          grep -oE 'GROUP=[A-Za-z0-9_-]+' index.html | sort -u | tr '\n' ' '; echo
+          echo "-- SPECIAL values:"
+          grep -oE 'SPECIAL=[A-Za-z0-9_-]+' index.html | sort -u | tr '\n' ' '; echo
+          echo "-- other gp.php / sup-gp.php / table query shapes:"
+          grep -oE '(gp|sup-gp|table|gp-first|gp-last)\.php\?[A-Za-z]+=' index.html | sort | uniq -c
+          echo "-- lines mentioning 30 days or launches (tags stripped):"
+          grep -iE '30|launch' index.html | sed -E 's/<[^>]+>/ /g; s/[[:space:]]+/ /g' | cut -c1-240 | head -40
+          echo "-- raw anchors mentioning 30 days or launches:"
+          grep -ioE '<a [^>]*href="[^"]*"[^>]*>[^<]*(30|launch)[^<]*</a>' index.html | cut -c1-300 | head -20
+          echo "-- any notice about changes:"
+          grep -iE 'retire|deprecat|no longer|renam|discontinu|notice|changed' index.html | sed -E 's/<[^>]+>/ /g; s/[[:space:]]+/ /g' | cut -c1-300 | head -20
 
-      - name: GROUP=analyst query
+      - name: Candidate replacements found on the page
         run: |
           set -uo pipefail
-          code=$(curl -sS -o a.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?GROUP=analyst&FORMAT=tle") || true
-          echo "GROUP=analyst -> HTTP $code, $(wc -c < a.txt) bytes, $(grep -cE '^1 ' a.txt || true) objects"
+          curl -sS -L -o index.html --max-time 60 "https://celestrak.org/NORAD/elements/" || true
+          cands=$(grep -oE '(GROUP|SPECIAL)=[A-Za-z0-9_-]+' index.html | sort -u | grep -iE '30|launch|new|recent|last' || true)
+          [ -n "$cands" ] || echo "no candidate on the page"
+          for c in $cands; do
+            code=$(curl -sS -o c.txt -w "%{http_code}" --max-time 60 "https://celestrak.org/NORAD/elements/gp.php?${c}&FORMAT=tle") || code=000
+            echo "== ${c} -> HTTP ${code}, $(wc -c < c.txt) bytes, $(grep -cE '^1 ' c.txt || true) objects"
+            head -c 200 c.txt; echo
+            echo "-- launches in it (YYNNN, count):"
+            grep -E '^1 ' c.txt | cut -c10-14 | sort | uniq -c | tail -12
+            sleep 2
+          done
+
+      - name: Do "active" and the per-year catalog cover fresh launches?
+        run: |
+          set -uo pipefail
+          year=$(date -u +%Y)
+          curl -sS -o active.tle --max-time 120 "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle" || true
+          sleep 2
+          curl -sS -o year.tle --max-time 120 "https://celestrak.org/NORAD/elements/gp.php?INTDES=${year}&FORMAT=tle" || true
+          echo "active: $(grep -cE '^1 ' active.tle || true) objects; INTDES=${year}: $(grep -cE '^1 ' year.tle || true) objects"
+          echo "today is day $(date -u +%j) of ${year}"
+          grep -E '^1 ' active.tle | cut -c3-7 | sort -u > active.ids
+          # Per launch of the year, most recent last: objects, how many of them
+          # are missing from "active", and the newest epoch day seen.
+          grep -E '^1 ' year.tle | awk '{ id=substr($0,3,5); l=substr($0,10,5); ep=substr($0,19,5); print l, id, ep }' > year.rows
+          awk 'NR==FNR { a[$1]=1; next }
+               { n[$1]++; if (!($2 in a)) m[$1]++; if ($3 > e[$1]) e[$1]=$3 }
+               END { for (l in n) printf "%s objects=%d missing_from_active=%d newest_epoch=%s\n", l, n[l], m[l]+0, e[l] }' \
+              active.ids year.rows | sort | tail -25
+          echo "-- totals for the year:"
+          awk 'NR==FNR { a[$1]=1; next } { t++; if (!($2 in a)) m++ } END { printf "objects=%d missing_from_active=%d\n", t, m+0 }' active.ids year.rows
