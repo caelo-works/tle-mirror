@@ -1,7 +1,7 @@
 name: Mirror TLE
 
 # Snapshots CelesTrak GP element sets so networks that cannot reach
-# celestrak.org can still fetch TLEs (served via raw.githubusercontent.com).
+# celestrak.org can still fetch them (served via raw.githubusercontent.com).
 # GitHub's runners reach celestrak.org fine.
 
 on:
@@ -26,24 +26,41 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p tle
+          # Each group is fetched once, as OMM CSV, and its TLE file is derived
+          # from that: CelesTrak allows one download of a large group per data
+          # update (every 2 hours) whatever the format, and its TLE output no
+          # longer carries the objects cataloged from 100000 on.
           groups="active stations starlink oneweb last-30-days visual galileo gps-ops glo-ops science geo iridium-NEXT planet cosmos-2251-debris iridium-33-debris fengyun-1c-debris cosmos-1408-debris"
           ok=0
           for g in $groups; do
-            url="https://celestrak.org/NORAD/elements/gp.php?GROUP=${g}&FORMAT=tle"
-            if curl -fsS --retry 3 --retry-delay 5 --max-time 60 "$url" -o "tle/${g}.tle.new"; then
-              # A valid GP TLE payload has "1 " and "2 " element lines; CelesTrak
-              # sometimes serves an HTML error page with HTTP 200.
-              if grep -qE '^1 ' "tle/${g}.tle.new" && grep -qE '^2 ' "tle/${g}.tle.new"; then
-                mv "tle/${g}.tle.new" "tle/${g}.tle"
-                ok=$((ok+1))
-                echo "ok: ${g} ($(grep -cE '^1 ' "tle/${g}.tle") objects)"
+            url="https://celestrak.org/NORAD/elements/gp.php?GROUP=${g}&FORMAT=csv"
+            code=$(curl -sS --retry 3 --retry-delay 5 --max-time 60 -w "%{http_code}" "$url" -o "tle/${g}.csv.new") || code=000
+            # CelesTrak also serves plain-text messages, so the header is checked
+            # and omm2tle.py validates every row before anything is replaced.
+            if [ "$code" = "200" ] && head -1 "tle/${g}.csv.new" | grep -q "NORAD_CAT_ID"; then
+              if counts=$(python3 scripts/omm2tle.py "tle/${g}.csv.new" "tle/${g}.tle.new"); then
+                read -r written skipped <<<"$counts"
+                if [ $((written + skipped)) -gt 0 ]; then
+                  mv "tle/${g}.csv.new" "tle/${g}.csv"
+                  if [ "$written" -gt 0 ]; then
+                    mv "tle/${g}.tle.new" "tle/${g}.tle"
+                  else
+                    rm -f "tle/${g}.tle.new"
+                    echo "note: no object of ${g} fits the TLE format, ${g}.tle left as it is"
+                  fi
+                  ok=$((ok+1))
+                  echo "ok: ${g} ($((written + skipped)) objects, ${written} of them in the TLE file)"
+                else
+                  echo "::warning::${g} returned no object"
+                  rm -f "tle/${g}.csv.new" "tle/${g}.tle.new"
+                fi
               else
-                echo "::warning::${g} returned a non-TLE payload"
-                rm -f "tle/${g}.tle.new"
+                echo "::warning::${g} returned a malformed OMM payload"
+                rm -f "tle/${g}.csv.new" "tle/${g}.tle.new"
               fi
             else
-              echo "::warning::fetch failed for ${g}"
-              rm -f "tle/${g}.tle.new" || true
+              echo "::warning::fetch failed for ${g} (HTTP ${code}): $(head -c 160 "tle/${g}.csv.new" 2>/dev/null | tr '\r\n' '  ')"
+              rm -f "tle/${g}.csv.new"
             fi
           done
           [ "$ok" -gt 0 ] || { echo "::error::no groups fetched"; exit 1; }
@@ -57,15 +74,27 @@ jobs:
           # pub/TLE/catalog.txt now returns 403), so rebuild it from one GP
           # query per launch year. This covers rocket bodies and defunct
           # payloads that the curated groups above do not.
-          : > tle/catalog.tle.new
+          : > tle/catalog.csv.new
           fails=0
+          header=""
           for y in $(seq 1957 "$(date -u +%Y)"); do
-            code=$(curl -sS --retry 2 --retry-delay 5 --max-time 60 -w "%{http_code}" "https://celestrak.org/NORAD/elements/gp.php?INTDES=${y}&FORMAT=tle" -o /tmp/year.tle) || code=000
+            code=$(curl -sS --retry 2 --retry-delay 5 --max-time 60 -w "%{http_code}" "https://celestrak.org/NORAD/elements/gp.php?INTDES=${y}&FORMAT=csv" -o /tmp/year.csv) || code=000
             if [ "$code" = "200" ]; then
               # Years whose objects have all decayed can also return a plain-text
-              # "No GP data found" message; skip anything without element lines.
-              if grep -qE '^1 ' /tmp/year.tle && grep -qE '^2 ' /tmp/year.tle; then
-                cat /tmp/year.tle >> tle/catalog.tle.new
+              # "No GP data found" message; skip anything without the CSV header.
+              h=$(head -1 /tmp/year.csv | tr -d '\r')
+              if grep -q "NORAD_CAT_ID" <<<"$h"; then
+                if [ -z "$header" ]; then
+                  header="$h"
+                  printf '%s\n' "$header" >> tle/catalog.csv.new
+                fi
+                if [ "$h" = "$header" ]; then
+                  # One header for the whole file; every row ends with a newline.
+                  tail -n +2 /tmp/year.csv | sed -e '$a\' >> tle/catalog.csv.new
+                else
+                  echo "::warning::catalog: launch year ${y} has a different CSV header"
+                  fails=$((fails+1))
+                fi
               fi
             elif [ "$code" = "404" ]; then
               # No objects from that launch year still have GP data (e.g. 1957).
@@ -76,13 +105,19 @@ jobs:
             fi
             sleep 0.3
           done
-          n=$(grep -cE '^1 ' tle/catalog.tle.new || true)
-          if [ "$fails" -eq 0 ] && [ "$n" -ge 20000 ]; then
+          n=$(( $(wc -l < tle/catalog.csv.new) - 1 ))
+          written=0
+          if [ "$fails" -eq 0 ] && [ "$n" -ge 20000 ] &&
+             counts=$(python3 scripts/omm2tle.py tle/catalog.csv.new tle/catalog.tle.new); then
+            read -r written skipped <<<"$counts"
+          fi
+          if [ "$written" -ge 20000 ]; then
+            mv tle/catalog.csv.new tle/catalog.csv
             mv tle/catalog.tle.new tle/catalog.tle
-            echo "ok: catalog (${n} objects)"
+            echo "ok: catalog (${n} objects, ${written} of them in the TLE file)"
           else
-            rm -f tle/catalog.tle.new
-            echo "catalog: incomplete (${fails} year(s) failed, ${n} objects), kept previous copy if any"
+            rm -f tle/catalog.csv.new tle/catalog.tle.new
+            echo "catalog: incomplete (${fails} year(s) failed, ${n} objects, ${written} in TLE form), kept previous copy if any"
           fi
 
       - name: Fetch McCants classified elements (best effort)
